@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Live GPS Path</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
+  canvas { width: 100%; height: 58vh; display: block; background: #181818; border-radius: 10px; touch-action: none; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; margin-top: 10px; font-size: 0.95rem; }
+  .stats div { display: flex; justify-content: space-between; border-bottom: 1px solid #2a2a2a; padding: 4px 0; }
+  .stats b { font-weight: normal; color: #999; }
+  .stats span { font-family: ui-monospace, monospace; }
+  #coords { font-family: ui-monospace, monospace; margin-top: 8px; font-size: 1rem; text-align: center; }
+  .buttons { display: flex; gap: 8px; margin-top: 10px; }
+  button { flex: 1; font-size: 1.05rem; padding: 12px; border: 0; border-radius: 8px; background: #2b7; color: #fff; }
+  button.stop { background: #c44; }
+  button.secondary { background: #444; flex: 0.5; }
+  #status { margin-top: 8px; color: #aaa; font-size: 0.9rem; text-align: center; }
+</style>
+</head>
+<body>
+<canvas id="plot"></canvas>
+<div id="coords">—</div>
+<div class="stats">
+  <div><b>Accuracy</b><span id="acc">—</span></div>
+  <div><b>Speed</b><span id="speed">—</span></div>
+  <div><b>Distance</b><span id="dist">0 m</span></div>
+  <div><b>Points</b><span id="count">0</span></div>
+  <div><b>Altitude</b><span id="alt">—</span></div>
+  <div><b>Last fix</b><span id="time">—</span></div>
+</div>
+<div class="buttons">
+  <button id="toggle">Start</button>
+  <button id="clear" class="secondary">Clear</button>
+</div>
+<div id="status">Tap Start and allow location access.</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const R = 6371000, toRad = d => d * Math.PI / 180;
+const MIN_ACCURACY = 30;   // metres; worse fixes are shown but not added to the path
+
+let watchId = null, wakeLock = null;
+let origin = null;         // {lat, lon} reference point for the local plane
+let path = [];             // [{x, y}] in metres east/north of origin
+let current = null;        // {x, y, acc}
+let total = 0;
+
+// Project lat/lon to metres on a flat plane around the origin (fine for a few km)
+function project(lat, lon) {
+  return {
+    x: R * toRad(lon - origin.lon) * Math.cos(toRad(origin.lat)),
+    y: R * toRad(lat - origin.lat)
+  };
+}
+
+function fmtDist(m) { return m < 1000 ? m.toFixed(0) + ' m' : (m / 1000).toFixed(2) + ' km'; }
+
+// Pick a "nice" grid step (1, 2, 5 × 10^n metres)
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / p;
+  return (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * p;
+}
+
+const canvas = $('plot'), ctx = canvas.getContext('2d');
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  if (canvas.width !== W * dpr || canvas.height !== H * dpr) {
+    canvas.width = W * dpr; canvas.height = H * dpr;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  // Bounds of everything we want visible
+  const pts = current ? path.concat([current]) : path.slice();
+  if (!pts.length) pts.push({ x: 0, y: 0 });
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of pts) {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  }
+  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+  const span = Math.max(maxX - minX, maxY - minY, 20) * 1.25;   // at least 20 m visible
+  const scale = Math.min(W, H) / span;                           // px per metre
+  const sx = x => W / 2 + (x - cx) * scale;
+  const sy = y => H / 2 - (y - cy) * scale;                      // north up
+
+  // Grid
+  const step = niceStep(span / 6);
+  const left = cx - W / 2 / scale, right = cx + W / 2 / scale;
+  const bottom = cy - H / 2 / scale, top = cy + H / 2 / scale;
+  ctx.lineWidth = 1;
+  for (let x = Math.floor(left / step) * step; x <= right; x += step) {
+    ctx.strokeStyle = Math.abs(x) < step / 2 ? '#3a3a3a' : '#262626';
+    ctx.beginPath(); ctx.moveTo(sx(x), 0); ctx.lineTo(sx(x), H); ctx.stroke();
+  }
+  for (let y = Math.floor(bottom / step) * step; y <= top; y += step) {
+    ctx.strokeStyle = Math.abs(y) < step / 2 ? '#3a3a3a' : '#262626';
+    ctx.beginPath(); ctx.moveTo(0, sy(y)); ctx.lineTo(W, sy(y)); ctx.stroke();
+  }
+
+  // Path
+  if (path.length > 1) {
+    ctx.strokeStyle = '#4af';
+    ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.beginPath();
+    path.forEach((p, i) => i ? ctx.lineTo(sx(p.x), sy(p.y)) : ctx.moveTo(sx(p.x), sy(p.y)));
+    ctx.stroke();
+  }
+
+  // Start marker
+  if (path.length) {
+    ctx.fillStyle = '#2b7';
+    ctx.beginPath(); ctx.arc(sx(path[0].x), sy(path[0].y), 6, 0, 2 * Math.PI); ctx.fill();
+  }
+
+  // Current position with accuracy circle
+  if (current) {
+    ctx.fillStyle = 'rgba(255,200,60,0.15)';
+    ctx.beginPath(); ctx.arc(sx(current.x), sy(current.y), current.acc * scale, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = '#fc3';
+    ctx.strokeStyle = '#111'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(sx(current.x), sy(current.y), 7, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+  }
+
+  // Labels
+  ctx.fillStyle = '#aaa';
+  ctx.font = '13px -apple-system, system-ui, sans-serif';
+  ctx.fillText('Grid: ' + fmtDist(step), 10, H - 10);
+  ctx.textAlign = 'right';
+  ctx.fillText('N ↑', W - 10, 20);
+  ctx.textAlign = 'left';
+}
+
+function onPos(p) {
+  const c = p.coords;
+  if (!origin) origin = { lat: c.latitude, lon: c.longitude };
+  const pt = project(c.latitude, c.longitude);
+  current = { x: pt.x, y: pt.y, acc: c.accuracy };
+
+  // Add to path only for accurate fixes that actually moved (limits GPS jitter)
+  if (c.accuracy <= MIN_ACCURACY) {
+    const last = path[path.length - 1];
+    const d = last ? Math.hypot(pt.x - last.x, pt.y - last.y) : Infinity;
+    if (!last || d > Math.max(2, c.accuracy / 2)) {
+      if (last) total += d;
+      path.push(pt);
+    }
+  }
+
+  $('coords').textContent = c.latitude.toFixed(6) + ', ' + c.longitude.toFixed(6);
+  $('acc').textContent = '±' + c.accuracy.toFixed(0) + ' m';
+  $('speed').textContent = c.speed != null ? (c.speed * 3.6).toFixed(1) + ' km/h' : '—';
+  $('alt').textContent = c.altitude != null ? c.altitude.toFixed(0) + ' m' : '—';
+  $('time').textContent = new Date(p.timestamp).toLocaleTimeString();
+  $('dist').textContent = fmtDist(total);
+  $('count').textContent = path.length;
+  $('status').textContent = c.accuracy <= MIN_ACCURACY ? 'Tracking…' : 'Tracking (weak signal, not recording)…';
+  draw();
+}
+
+function onErr(e) {
+  const msg = { 1: 'Permission denied', 2: 'Position unavailable', 3: 'Timeout' }[e.code] || e.message;
+  $('status').textContent = 'Error: ' + msg;
+}
+
+async function keepAwake() {
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
+}
+
+$('toggle').onclick = () => {
+  if (watchId === null) {
+    if (!('geolocation' in navigator)) { $('status').textContent = 'Geolocation not supported.'; return; }
+    watchId = navigator.geolocation.watchPosition(onPos, onErr,
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+    keepAwake();
+    $('toggle').textContent = 'Stop';
+    $('toggle').className = 'stop';
+    $('status').textContent = 'Waiting for fix…';
+  } else {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    if (wakeLock) { wakeLock.release(); wakeLock = null; }
+    $('toggle').textContent = 'Start';
+    $('toggle').className = '';
+    $('status').textContent = 'Stopped.';
+  }
+};
+
+$('clear').onclick = () => {
+  origin = null; path = []; current = null; total = 0;
+  $('dist').textContent = '0 m'; $('count').textContent = '0';
+  draw();
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && watchId !== null) keepAwake();
+});
+window.addEventListener('resize', draw);
+draw();
+</script>
+</body>
+</html>
