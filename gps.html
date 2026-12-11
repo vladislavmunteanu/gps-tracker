@@ -32,6 +32,8 @@
   <div><b>Points</b><span id="count">0</span></div>
   <div><b>Altitude</b><span id="alt">—</span></div>
   <div><b>Last fix</b><span id="time">—</span></div>
+  <div><b>Steps</b><span id="steps">0</span></div>
+  <div><b>Step dist</b><span id="stepdist">0 m</span></div>
 </div>
 <div class="buttons">
   <button id="toggle">Start</button>
@@ -69,6 +71,11 @@ let total = 0;
 let heading = null;        // compass heading in degrees (0 = north, 90 = east), smoothed
 let rotateMode = true;     // true = map turns so the direction you face is up
 let compassStarted = false, drawQueued = false;
+
+// Step counter (from the accelerometer)
+const STEP_LENGTH = 0.7;   // metres per step; roughly 0.415 × your height
+let steps = 0, motionStarted = false;
+let accSmooth = null, accBase = null, aboveThreshold = false, lastStepTime = 0;
 
 // Project lat/lon to metres on a flat plane around the origin (fine for a few km)
 function project(lat, lon) {
@@ -235,6 +242,45 @@ function startCompass() {
   else window.addEventListener('deviceorientation', onOrient);
 }
 
+// Detect steps as bounces in total acceleration
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x == null || watchId === null) return;
+  const mag = Math.hypot(a.x, a.y, a.z);
+  if (accSmooth === null) { accSmooth = accBase = mag; return; }
+  accSmooth = accSmooth * 0.8 + mag * 0.2;      // remove jitter
+  accBase = accBase * 0.98 + accSmooth * 0.02;  // slowly-tracked gravity level
+  const d = accSmooth - accBase;
+  const now = performance.now();
+  if (!aboveThreshold && d > 1.2) {
+    aboveThreshold = true;
+    if (now - lastStepTime > 300) {             // ignore double-counts within 0.3 s
+      steps++;
+      lastStepTime = now;
+      $('steps').textContent = steps;
+      $('stepdist').textContent = fmtDist(steps * STEP_LENGTH);
+    }
+  } else if (aboveThreshold && d < 0.3) {
+    aboveThreshold = false;
+  }
+}
+
+function startMotion() {
+  if (motionStarted) return;
+  motionStarted = true;
+  window.addEventListener('devicemotion', onMotion);
+}
+
+function requestMotion() {
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+    DeviceMotionEvent.requestPermission()
+      .then(r => { if (r === 'granted') startMotion(); else $('status').textContent = 'Motion permission denied (no step count).'; })
+      .catch(() => {});
+  } else {
+    startMotion();
+  }
+}
+
 function requestCompass() {
   // iOS requires asking permission from a tap
   if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
@@ -302,6 +348,7 @@ async function keepAwake() {
 $('toggle').onclick = () => {
   if (watchId === null) {
     if (!('geolocation' in navigator)) { $('status').textContent = 'Geolocation not supported.'; return; }
+    requestMotion();
     requestCompass();
     watchId = navigator.geolocation.watchPosition(onPos, onErr,
       { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
@@ -321,6 +368,7 @@ $('toggle').onclick = () => {
 
 $('clear').onclick = () => {
   origin = null; path = []; raw = []; kf = null; current = null; total = 0;
+  steps = 0; $('steps').textContent = '0'; $('stepdist').textContent = '0 m';
   $('dist').textContent = '0 m'; $('count').textContent = '0';
   draw();
 };
