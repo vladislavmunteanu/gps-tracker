@@ -18,6 +18,7 @@
   button.stop { background: #c44; }
   button.secondary { background: #e2e2e6; color: #1d1d1f; flex: 0.5; }
   select { font-size: 1rem; padding: 10px; border-radius: 8px; background: #fff; color: #1d1d1f; border: 1px solid #d0d0d5; flex: 0.8; }
+  button.wide { flex: 1; }
   #status { margin-top: 8px; color: #6e6e73; font-size: 0.9rem; text-align: center; }
 </style>
 </head>
@@ -41,6 +42,9 @@
   </select>
   <button id="clear" class="secondary">Clear</button>
 </div>
+<div class="buttons">
+  <button id="rotate" class="secondary wide">Rotate with phone: On</button>
+</div>
 <div id="status">Tap Start and allow location access.</div>
 
 <script>
@@ -62,6 +66,9 @@ let origin = null;         // {lat, lon} reference point for the local plane
 let path = [];             // [{x, y}] in metres east/north of origin
 let current = null;        // {x, y, acc}
 let total = 0;
+let heading = null;        // compass heading in degrees (0 = north, 90 = east), smoothed
+let rotateMode = true;     // true = map turns so the direction you face is up
+let compassStarted = false, drawQueued = false;
 
 // Project lat/lon to metres on a flat plane around the origin (fine for a few km)
 function project(lat, lon) {
@@ -91,7 +98,7 @@ function draw() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
 
-  // Bounds of everything we want visible
+  // Fit everything visible. Uses the radius around the centre so zoom doesn't change as the map rotates.
   const pts = path.concat(raw.slice(-50));
   if (current) pts.push(current);
   if (!pts.length) pts.push({ x: 0, y: 0 });
@@ -101,60 +108,142 @@ function draw() {
     minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
   }
   const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
-  const span = Math.max(maxX - minX, maxY - minY, 20) * 1.25;   // at least 20 m visible
+  let rad = 0;
+  for (const p of pts) rad = Math.max(rad, Math.hypot(p.x - cx, p.y - cy));
+  const span = Math.max(2 * rad, 20) * 1.25;                    // at least 20 m visible
   const scale = Math.min(W, H) / span;                           // px per metre
-  const sx = x => W / 2 + (x - cx) * scale;
-  const sy = y => H / 2 - (y - cy) * scale;                      // north up
 
-  // Grid
+  // Rotation: in rotate mode, the direction you face points up the screen
+  const th = rotateMode && heading !== null ? toRad(heading) : 0;
+  const cos = Math.cos(th), sin = Math.sin(th);
+  const S = (x, y) => {
+    const dx = x - cx, dy = y - cy;
+    return [W / 2 + (dx * cos - dy * sin) * scale, H / 2 - (dx * sin + dy * cos) * scale];
+  };
+  const line = (x1, y1, x2, y2) => {
+    const a = S(x1, y1), b = S(x2, y2);
+    ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+  };
+  const dot = (x, y, r) => { const a = S(x, y); ctx.beginPath(); ctx.arc(a[0], a[1], r, 0, 2 * Math.PI); };
+
+  // Grid (drawn over a circle that covers the screen at any rotation)
   const step = niceStep(span / 6);
-  const left = cx - W / 2 / scale, right = cx + W / 2 / scale;
-  const bottom = cy - H / 2 / scale, top = cy + H / 2 / scale;
+  const view = Math.hypot(W, H) / 2 / scale;
   ctx.lineWidth = 1;
-  for (let x = Math.floor(left / step) * step; x <= right; x += step) {
+  for (let x = Math.floor((cx - view) / step) * step; x <= cx + view; x += step) {
     ctx.strokeStyle = Math.abs(x) < step / 2 ? '#b8bcc4' : '#e6e8ec';
-    ctx.beginPath(); ctx.moveTo(sx(x), 0); ctx.lineTo(sx(x), H); ctx.stroke();
+    line(x, cy - view, x, cy + view);
   }
-  for (let y = Math.floor(bottom / step) * step; y <= top; y += step) {
+  for (let y = Math.floor((cy - view) / step) * step; y <= cy + view; y += step) {
     ctx.strokeStyle = Math.abs(y) < step / 2 ? '#b8bcc4' : '#e6e8ec';
-    ctx.beginPath(); ctx.moveTo(0, sy(y)); ctx.lineTo(W, sy(y)); ctx.stroke();
+    line(cx - view, y, cx + view, y);
   }
 
   // Raw fixes (faint)
   ctx.fillStyle = 'rgba(0,0,0,0.2)';
-  for (const p of raw) { ctx.beginPath(); ctx.arc(sx(p.x), sy(p.y), 2.5, 0, 2 * Math.PI); ctx.fill(); }
+  for (const p of raw) { dot(p.x, p.y, 2.5); ctx.fill(); }
 
   // Path
   if (path.length > 1) {
     ctx.strokeStyle = '#0a6cdf';
     ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
     ctx.beginPath();
-    path.forEach((p, i) => i ? ctx.lineTo(sx(p.x), sy(p.y)) : ctx.moveTo(sx(p.x), sy(p.y)));
+    path.forEach((p, i) => { const a = S(p.x, p.y); i ? ctx.lineTo(a[0], a[1]) : ctx.moveTo(a[0], a[1]); });
     ctx.stroke();
   }
 
   // Start marker
-  if (path.length) {
-    ctx.fillStyle = '#2b7';
-    ctx.beginPath(); ctx.arc(sx(path[0].x), sy(path[0].y), 6, 0, 2 * Math.PI); ctx.fill();
-  }
+  if (path.length) { ctx.fillStyle = '#2b7'; dot(path[0].x, path[0].y, 6); ctx.fill(); }
 
-  // Current position with accuracy circle
+  // Current position: accuracy circle, facing arrow, dot
   if (current) {
+    const [px, py] = S(current.x, current.y);
     ctx.fillStyle = 'rgba(255,149,0,0.15)';
-    ctx.beginPath(); ctx.arc(sx(current.x), sy(current.y), current.acc * scale, 0, 2 * Math.PI); ctx.fill();
+    ctx.beginPath(); ctx.arc(px, py, current.acc * scale, 0, 2 * Math.PI); ctx.fill();
+    if (heading !== null) {
+      const a = toRad(heading) - th;                 // facing direction in screen space
+      const ux = Math.sin(a), uy = -Math.cos(a);
+      ctx.fillStyle = '#ff9500';
+      ctx.beginPath();
+      ctx.moveTo(px + ux * 20, py + uy * 20);
+      ctx.lineTo(px - uy * 7, py + ux * 7);
+      ctx.lineTo(px + uy * 7, py - ux * 7);
+      ctx.closePath(); ctx.fill();
+    }
     ctx.fillStyle = '#ff9500';
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(sx(current.x), sy(current.y), 7, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(px, py, 7, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
   }
+
+  // Compass (top right): red needle points to north
+  const ox = W - 32, oy = 32, nx = -Math.sin(th), ny = -Math.cos(th);
+  ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.strokeStyle = '#d0d0d5'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(ox, oy, 22, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+  const needle = (dir, color) => {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(ox + nx * 15 * dir, oy + ny * 15 * dir);
+    ctx.lineTo(ox - ny * 4, oy + nx * 4);
+    ctx.lineTo(ox + ny * 4, oy - nx * 4);
+    ctx.closePath(); ctx.fill();
+  };
+  needle(1, '#e0352b'); needle(-1, '#b8bcc4');
+  ctx.fillStyle = '#e0352b';
+  ctx.font = 'bold 11px -apple-system, system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('N', ox + nx * 30, oy + ny * 30);
+  ctx.textBaseline = 'alphabetic';
 
   // Labels
   ctx.fillStyle = '#6e6e73';
   ctx.font = '13px -apple-system, system-ui, sans-serif';
-  ctx.fillText('Grid: ' + fmtDist(step), 10, H - 10);
-  ctx.textAlign = 'right';
-  ctx.fillText('N ↑', W - 10, 20);
   ctx.textAlign = 'left';
+  ctx.fillText('Grid: ' + fmtDist(step), 10, H - 10);
+  if (heading !== null) {
+    ctx.textAlign = 'right';
+    ctx.fillText(heading.toFixed(0) + '°', W - 10, H - 10);
+    ctx.textAlign = 'left';
+  }
+}
+
+function queueDraw() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; draw(); });
+}
+
+// Compass: iOS gives webkitCompassHeading; Android gives absolute alpha
+function onOrient(e) {
+  let h = null;
+  if (e.webkitCompassHeading != null) h = e.webkitCompassHeading;
+  else if (e.absolute && e.alpha != null) h = 360 - e.alpha;
+  if (h == null) return;
+  h += (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+  h = ((h % 360) + 360) % 360;
+  if (heading === null) heading = h;
+  else {
+    const diff = ((h - heading + 540) % 360) - 180;   // shortest way round
+    heading = (heading + diff * 0.25 + 360) % 360;    // smooth out jitter
+  }
+  queueDraw();
+}
+
+function startCompass() {
+  if (compassStarted) return;
+  compassStarted = true;
+  if ('ondeviceorientationabsolute' in window) window.addEventListener('deviceorientationabsolute', onOrient);
+  else window.addEventListener('deviceorientation', onOrient);
+}
+
+function requestCompass() {
+  // iOS requires asking permission from a tap
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+    DeviceOrientationEvent.requestPermission()
+      .then(r => { if (r === 'granted') startCompass(); else $('status').textContent = 'Compass permission denied.'; })
+      .catch(() => {});
+  } else {
+    startCompass();
+  }
 }
 
 function onPos(p) {
@@ -213,6 +302,7 @@ async function keepAwake() {
 $('toggle').onclick = () => {
   if (watchId === null) {
     if (!('geolocation' in navigator)) { $('status').textContent = 'Geolocation not supported.'; return; }
+    requestCompass();
     watchId = navigator.geolocation.watchPosition(onPos, onErr,
       { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
     keepAwake();
@@ -238,6 +328,12 @@ $('clear').onclick = () => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && watchId !== null) keepAwake();
 });
+$('rotate').onclick = () => {
+  rotateMode = !rotateMode;
+  $('rotate').textContent = 'Rotate with phone: ' + (rotateMode ? 'On' : 'Off');
+  requestCompass();
+  draw();
+};
 $('sens').onchange = e => { cfg = PRESETS[e.target.value]; };
 window.addEventListener('resize', draw);
 draw();
